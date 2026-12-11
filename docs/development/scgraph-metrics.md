@@ -1,152 +1,89 @@
-# Proposal: scGraph metrics from the Islander paper
+# scGraph metrics
 
-Status: development proposal. No metric implementation or benchmark behavior changes
-are included yet.
+scGraph evaluates bio conservation by comparing relationships between cell types before and after integration.
+The aim is to add it alongside the existing metrics in scib-metrics.
+These are notes for the implementation; the metric functions and tests have not been added yet.
 
-## Objective and scope
+The metrics would use integrated embeddings from `adata.obsm`.
+The Islander model and its training code are not needed.
 
-Add scGraph evaluation of bio conservation to scib-metrics,
-using existing cell embeddings supplied by the caller. The contribution covers
-the main scGraph score and its two companion diagnostics.
+See the [paper][], [original implementation][], and [centroid functions][].
 
-Islander embedding generation, model training, losses, fine-tuning, and model
-dependencies are out of scope. No Islander embeddings are required to use these
-metrics.
+## Metrics
 
-## Sources
+The original implementation returns three scores:
 
-- Wang, Leskovec, and Regev, *Limitations of cell embedding metrics assessed using
-  drifting islands*, published online 11 June 2025:
-  https://doi.org/10.1038/s41587-025-02702-z
-- Pinned reference implementation:
-  https://github.com/Genentech/Islander/blob/26782db24682c696bb17b9d5854d86969e933c3c/src/scGraph.py
-- Pinned centroid and distance helpers:
-  https://github.com/Genentech/Islander/blob/26782db24682c696bb17b9d5854d86969e933c3c/src/Utils_Handler.py
-- Standalone evaluation package: https://pypi.org/project/scgraph-eval/
+- `Corr-Weighted`: Pearson correlation weighted by inverse reference distance. This is the scGraph score.
+- `Corr-PCA`: Pearson correlation without weights.
+- `Rank-PCA`: Spearman correlation.
 
-The Islander paper uses scib-metrics to compute existing benchmark metrics.
-That is separate from integrating its new scGraph evaluation into this library.
+Each score is calculated per cell type and then averaged.
+Scores are in [-1, 1], where higher values indicate better preservation of cell type relationships.
 
-## Scores to implement
+The README calls `Corr-Weighted` a weighted rank correlation and names the output `Corr-Weights`.
+It also describes `Rank-PCA` as rank differences.
+The code computes weighted Pearson correlation and Spearman correlation, respectively.
+We should follow the original implementation and document these differences.
 
-| Reference output | Computation in the pinned code | Role |
-| --- | --- | --- |
-| Corr-Weighted | Pearson correlation weighted by inverse reference distance | Main scGraph score |
-| Corr-PCA | Unweighted Pearson correlation | Companion diagnostic |
-| Rank-PCA | Spearman correlation | Companion diagnostic |
+## Pre-integration data
 
-Each score averages correlations computed per cell type against the reference
-consensus distance matrix. Correlations have a natural range of -1 to 1, with
-larger values indicating better preservation.
+The input should contain normalized, log1p-transformed expression, batch labels, and cell type labels in the same cell order.
+Normalization and log transformation should be done before calling the metric.
 
-The Islander README calls the primary score a weighted rank correlation and
-uses the spelling `Corr-Weights`. The pinned implementation instead computes
-weighted Pearson correlation and returns `Corr-Weighted`. It also computes
-Spearman correlation for `Rank-PCA`, not a raw rank difference. Preserve and test
-the reference computations; make these naming and description discrepancies
-explicit in the public documentation.
+The original implementation:
 
-## Reference construction
+1. Excludes cell types with fewer than 10 cells across the whole dataset.
+2. Skips batches with fewer than 100 cells.
+3. Selects 1000 highly variable genes within each batch and computes 10 principal components.
+4. Computes a trimmed mean for each cell type, removing 5% from each end of each component.
+5. Computes Euclidean distances between these means and divides each column by its maximum.
+6. Aligns cell type labels across batches, averages the available distances, and divides each column by its maximum again.
 
-1. Accept normalized, log1p-transformed, unintegrated expression, batch labels,
-   and cell-type labels with a shared cell order. Do not silently normalize or
-   log-transform input.
-2. Identify cell types with fewer than 10 cells globally and exclude them from
-   centroid construction, matching the pinned code. This threshold is global,
-   not per cell-type/batch pair.
-3. Skip batches with fewer than 100 cells.
-4. Within each retained batch, select 1,000 highly variable genes and calculate
-   a 10-component PCA. These operations use the batch's expression data.
-5. Compute coordinate-wise trimmed means for each retained cell type, removing
-   5% at each end of each coordinate's distribution.
-6. Compute Euclidean distances between the centroids, then normalize each
-   column by its maximum.
-7. Align cell-type labels across batches, average available entries, and
-   normalize each consensus column by its maximum again.
+The cell type threshold is applied across the whole dataset, not separately within each batch.
+These settings should be configurable.
+Inputs that are too small for the requested PCA or leave no batches should raise a clear error.
 
-All numeric settings should be configurable. Dimension limits, insufficient
-features, empty retained batches, and missing labels need explicit validation
-rather than silently changing the scientific definition.
+## Integrated embeddings
 
-## Embedding scoring and numerical behavior
+For each integrated embedding, compute the trimmed means across all cells, the distances between cell types,
+and the same normalization by column.
+Align cell type labels with the reference before calculating correlations.
 
-Compute trimmed cell-type centroids from the caller's embedding across all
-cells, calculate Euclidean distances, and normalize each column by its maximum.
-Align the resulting matrix to the reference by cell-type identity.
+The weighted correlation uses inverse reference distances, with zero weight for zero distances.
+The unweighted correlations include the diagonal.
+Missing cell type pairs are dropped separately for each correlation.
 
-For each cell type, compare available paired distances. The weighted score uses
-weights proportional to the inverse reference distance, assigning zero weight
-to zero reference distances. The unweighted reference computations include the
-diagonal self-distance; preserve that behavior for parity and document it.
+Tests should cover missing labels, identical centroids, constant distances, and undefined correlations.
+Report how many cell types contribute to each score.
+Any differences from the original implementation should be documented.
 
-Handle absent cell-type pairs, coincident centroids, zero normalization maxima,
-constant columns, and undefined correlations explicitly. Report how many cell
-types contribute to a score; never turn undefined results into a perfect score.
-Document any deliberate departure from the pinned implementation.
+## Benchmarking pipeline
 
-## Proposed integration
+Add the functions to `scib_metrics.metrics` and the package exports.
+Follow the existing metric functions, docstrings, comments, and tests when adding the implementation.
 
-- Add focused metric code under `src/scib_metrics/metrics/` and export the
-  supported public functions from `src/scib_metrics/__init__.py`.
-- Separate reusable reference construction from scoring so multiple embeddings
-  share the same batch-specific reference.
-- Integrate the primary score through an opt-in `BioConservation` setting and
-  the corresponding `Benchmarker` preparation and dispatch paths.
-- Build the reference from the original unintegrated expression. The current
-  pooled pre-integration PCA used by PCR comparison is not a substitute for
-  scGraph's within-batch HVG/PCA reference.
-- Expose the two companion diagnostics without silently counting three
-  correlated outputs as three independent terms in the aggregate score.
-- Keep existing benchmark defaults and aggregate weighting unchanged. Decide
-  and document how the signed score participates in optional aggregation.
-- Use the existing numerical stack; avoid importing the Islander training
-  utilities, which bring in unrelated model dependencies.
-- Preserve the Islander MIT copyright and license notice for any adapted code.
+Add an optional setting in `BioConservation`, disabled by default.
+Calculate the reference once and reuse it across `embedding_obsm_keys` in `Benchmarker`.
+This needs the pre-integration expression data: the PCA used by `pcr_comparison` does not reproduce
+the HVG selection and PCA within each batch.
 
-## Repository conventions
+Keep the existing default metrics and aggregate scores unchanged.
+Before including scGraph in an aggregate score, decide how to handle its [-1, 1] range.
+The three outputs should not count as three independent bio conservation metrics.
 
-Use the surrounding scib-metrics implementation as the source of truth for
-style and vocabulary. The following files were read before preparing this
-proposal: `metrics/_sbee.py`, `metrics/_silhouette.py`,
-`metrics/_pcr_comparison.py`, `benchmark/_core.py`, their corresponding tests,
-the package exports, `docs/api.md`, `docs/references.bib`,
-`docs/contributing.md`, `.editorconfig`, `pyproject.toml`, and
-`.pre-commit-config.yaml`.
+Use the existing dependencies and retain the MIT license notice for code adapted from Islander.
 
-- Follow the existing function-based metric API, private helper naming,
-  explicit type annotations, and import groups.
-- Match the surrounding NumPy-style docstrings, parameter descriptions,
-  citation markup, short comments, punctuation, and character usage.
-- Use the repository's vocabulary: bio conservation, batch correction,
-  pre-integration, integrated embedding, labels, batches, and benchmarking.
-  Reuse existing parameter names such as `labels`, `batch_key`, `label_key`,
-  and `embedding_obsm_keys` where they serve the same purpose.
-- Follow Ruff's configured 120-character line length and formatting, including
-  double-quoted Python strings and trailing commas in multiline calls.
-- Use four-space indentation, UTF-8 encoding, LF line endings, no trailing
-  whitespace, and a final newline as specified by `.editorconfig`.
-- Extend the existing pytest, API documentation, citation, export, and
-  `BioConservation` patterns instead of introducing parallel conventions.
+## Tests
 
-Repository selection was checked on 11 December 2026: scib-metrics had a
-main-branch commit on 8 December 2026; original scIB's latest main-branch commit
-was on 27 April 2026.
+Compare all three scores with the original implementation, including an example with a displaced cell type.
+Also check cell order and label changes, dense and sparse inputs, missing cell types across batches,
+filtering thresholds, and that the input data is not modified.
 
-## Acceptance checklist
+Test the optional `Benchmarker` setting, reuse of the reference across embeddings, and the existing defaults.
+Add API documentation, a usage example, and the paper citation.
+Run the relevant pytest tests and the checks in `.pre-commit-config.yaml`.
+Compare results on a public dataset before reporting agreement with the paper.
 
-- [ ] Implement reference construction and all three score variants.
-- [ ] Add independent numerical fixtures matching the pinned reference code.
-- [ ] Test a geometry-preserving example and a deliberately displaced cluster.
-- [ ] Test invariance to cell ordering and consistent label renaming.
-- [ ] Test dense/sparse expression parity and no mutation of caller data.
-- [ ] Test partially overlapping labels across batches and all filtering rules.
-- [ ] Test coincident centroids, constant distances, and insufficient valid data.
-- [ ] Add opt-in Benchmarker integration and verify existing defaults.
-- [ ] Verify reference caching across multiple embeddings.
-- [ ] Add public API documentation, a minimal usage example, and the citation.
-- [ ] Run the project's relevant pytest suite and formatting checks.
-- [ ] Compare results on a documented public dataset before claiming paper parity.
-
-Validation for this initial proposal: the paper, reference source, contribution
-guide, and current benchmark integration points were inspected. No numerical
-tests have been run because no executable implementation is included.
+[paper]: https://doi.org/10.1038/s41587-025-02702-z
+[original implementation]: https://github.com/Genentech/Islander/blob/26782db24682c696bb17b9d5854d86969e933c3c/src/scGraph.py
+[centroid functions]: https://github.com/Genentech/Islander/blob/26782db24682c696bb17b9d5854d86969e933c3c/src/Utils_Handler.py

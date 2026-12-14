@@ -5,11 +5,14 @@ from ._lisi import clisi_knn, ilisi_knn, lisi_knn
 from ._nmi_ari import nmi_ari_cluster_labels_kmeans, nmi_ari_cluster_labels_leiden
 from ._pcr_comparison import pcr_comparison
 from ._sbee import sbee
+from ._scgraph import scgraph, scgraph_reference
 from ._silhouette import bras, silhouette_batch, silhouette_label
 
 __all__ = [
     "isolated_labels",
     "pcr_comparison",
+    "scgraph",
+    "scgraph_reference",
     "silhouette_label",
     "silhouette_batch",
     "bras",

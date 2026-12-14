@@ -49,6 +49,8 @@ scib_metrics.ilisi_knn(...)
     kbet
     kbet_per_label
     graph_connectivity
+    scgraph
+    scgraph_reference
 ```
 
 ## Utils

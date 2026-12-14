@@ -29,6 +29,7 @@ MetricType = bool | Kwargs
 _LABELS = "labels"
 _BATCH = "batch"
 _X_PRE = "X_pre"
+_SCGRAPH_REFERENCE = "scgraph_reference"
 _METRIC_TYPE = "Metric Type"
 _AGGREGATE_SCORE = "Aggregate score"
 
@@ -48,6 +49,7 @@ metric_name_cleaner = {
     "graph_connectivity": "Graph connectivity",
     "pcr_comparison": "PCR comparison",
     "sbee": "sBEE",
+    "scgraph": "scGraph",
 }
 
 
@@ -58,6 +60,12 @@ class BioConservation:
     Metrics can be included using a boolean flag. Custom keyword args can be
     used by passing a dictionary here. Keyword args should not set data-related
     parameters, such as `X` or `labels`.
+
+    For `scgraph`, `reference_kwargs` can contain keyword arguments for
+    :func:`~scib_metrics.scgraph_reference`. Set `trim_proportion` outside that
+    dictionary to use the same value for the reference and the embeddings.
+    The benchmarking pipeline uses weighted correlation, rescaled to [0, 1]
+    by default. The other correlations are available through :func:`~scib_metrics.scgraph`.
     """
 
     isolated_labels: MetricType = True
@@ -65,6 +73,7 @@ class BioConservation:
     nmi_ari_cluster_labels_kmeans: MetricType = True
     silhouette_label: MetricType = True
     clisi_knn: MetricType = True
+    scgraph: MetricType = False
 
 
 @dataclass(frozen=True)
@@ -98,6 +107,7 @@ class MetricAnnDataAPI(Enum):
     ilisi_knn = lambda ad, fn: fn(ad.uns["90_neighbor_res"], ad.obs[_BATCH])
     kbet_per_label = lambda ad, fn: fn(ad.uns["50_neighbor_res"], ad.obs[_BATCH], ad.obs[_LABELS])
     sbee = lambda ad, fn: fn(ad.uns["90_neighbor_res"], ad.X, ad.obs[_BATCH], ad.obs[_LABELS])
+    scgraph = lambda ad, fn: fn(ad.X, ad.obs[_LABELS], ad.uns[_SCGRAPH_REFERENCE])
 
 
 class Benchmarker:
@@ -133,6 +143,9 @@ class Benchmarker:
     `adata.X` should contain a form of the data that is not integrated, but is normalized. The `prepare` method will
     use `adata.X` for PCA via :func:`~scanpy.tl.pca`, which also only uses features masked via `adata.var['highly_variable']`.
 
+    If scGraph is enabled, `adata.X` must contain normalized, log1p-transformed expression.
+    Its reference is computed separately within each batch and reused across embeddings.
+
     See further usage examples in the following tutorial:
 
     1. :doc:`/notebooks/lung_example`
@@ -167,6 +180,7 @@ class Benchmarker:
         self._progress_bar = progress_bar
         self._compute_neighbors = True
         self._solver = solver
+        self._scgraph_kwargs = {}
 
         if self._bio_conservation_metrics is None and self._batch_correction_metrics is None:
             raise ValueError("Either batch or bio metrics must be defined.")
@@ -190,6 +204,25 @@ class Benchmarker:
         """
         gc.collect()
 
+        # Compute the scGraph reference once for all embeddings
+        scgraph_reference = None
+        if self._bio_conservation_metrics is not None and self._bio_conservation_metrics.scgraph:
+            use_scgraph = self._bio_conservation_metrics.scgraph
+            self._scgraph_kwargs = dict(use_scgraph) if isinstance(use_scgraph, dict) else {}
+            reference_kwargs = dict(self._scgraph_kwargs.pop("reference_kwargs", {}))
+            if "trim_proportion" in reference_kwargs:
+                raise ValueError("Set trim_proportion in the scgraph options, outside reference_kwargs.")
+            if self._scgraph_kwargs.get("method", "weighted") != "weighted":
+                raise ValueError("Benchmarker uses weighted scGraph. Use scgraph directly for the other correlations.")
+            self._scgraph_kwargs.setdefault("rescale", True)
+            scgraph_reference = scib_metrics.scgraph_reference(
+                self._adata.X,
+                self._adata.obs[self._label_key],
+                self._adata.obs[self._batch_key],
+                trim_proportion=self._scgraph_kwargs.get("trim_proportion", 0.05),
+                **reference_kwargs,
+            )
+
         # Compute PCA
         if self._pre_integrated_embedding_obsm_key is None:
             # This is how scib does it
@@ -202,6 +235,8 @@ class Benchmarker:
             self._emb_adatas[emb_key].obs[_BATCH] = np.asarray(self._adata.obs[self._batch_key].values)
             self._emb_adatas[emb_key].obs[_LABELS] = np.asarray(self._adata.obs[self._label_key].values)
             self._emb_adatas[emb_key].obsm[_X_PRE] = self._adata.obsm[self._pre_integrated_embedding_obsm_key]
+            if scgraph_reference is not None:
+                self._emb_adatas[emb_key].uns[_SCGRAPH_REFERENCE] = scgraph_reference
 
         # Compute neighbors
         if self._compute_neighbors:
@@ -255,7 +290,9 @@ class Benchmarker:
                     if use_metric_or_kwargs:
                         pbar.set_postfix_str(f"{metric_type}: {metric_name}") if pbar is not None else None
                         metric_fn = getattr(scib_metrics, metric_name)
-                        if isinstance(use_metric_or_kwargs, dict):
+                        if metric_name == "scgraph":
+                            metric_fn = partial(metric_fn, **self._scgraph_kwargs)
+                        elif isinstance(use_metric_or_kwargs, dict):
                             # Kwargs in this case
                             metric_fn = partial(metric_fn, **use_metric_or_kwargs)
                         metric_value = getattr(MetricAnnDataAPI, metric_name)(ad, metric_fn)

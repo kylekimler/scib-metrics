@@ -17,6 +17,7 @@ Quickstart <notebooks/lung_example>
 :titlesonly: true
 
 tutorials.md
+scgraph.md
 contributing.md
 template_usage.md
 ```
